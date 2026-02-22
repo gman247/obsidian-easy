@@ -70,6 +70,8 @@ cp filing-prompt.md ~/.config/note-sorter/filing-prompt.md
 
 ### 5. Set your API key
 
+> **Privacy note:** Each time the sorter runs, it sends the **names and folder paths** of every note in your vault to the Claude API so it can pick the right folder and suggest wikilinks. The actual *contents* of your vault notes are never sent — only the note being filed. If your note titles contain sensitive information, be aware they will leave your machine.
+
 ```bash
 # Option A: Add to your .env file (recommended for launchd)
 echo "ANTHROPIC_API_KEY=sk-ant-..." > ~/.config/note-sorter/.env
