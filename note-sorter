@@ -5,6 +5,7 @@
 # ///
 """Obsidian Note Sorter — watches ~/obsidian-drop/ and files notes into the vault."""
 
+import argparse
 import datetime
 import hashlib
 import json
@@ -18,6 +19,8 @@ import urllib.request
 import urllib.error
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+
+VERSION = "1.0.0"
 
 import anthropic
 
@@ -188,10 +191,17 @@ def build_vault_index(vault_path: str, cache_path: Path,
     return notes
 
 
-def format_index_for_prompt(notes: list[dict]) -> str:
+def format_index_for_prompt(notes: list[dict],
+                            logger: logging.Logger) -> str:
     """Format the vault index as a compact list for the Claude prompt."""
     lines = [f"{n['name']} | {n['path']}" for n in notes]
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    # Rough token estimate: ~4 chars per token for English text
+    est_tokens = len(text) // 4
+    if est_tokens > 50_000:
+        logger.warning("Vault index is ~%dk tokens — consider excluding more "
+                        "directories to reduce API costs", est_tokens // 1000)
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -244,6 +254,7 @@ def analyze_note(client: anthropic.Anthropic, note_content: str,
 
     logger.debug("Sending to Claude: %d chars", len(user_message))
 
+    last_err: Exception | None = None
     for attempt in range(2):
         try:
             response = client.messages.create(
@@ -255,20 +266,18 @@ def analyze_note(client: anthropic.Anthropic, note_content: str,
             text = response.content[0].text.strip()
             return parse_claude_response(text)
 
-        except anthropic.RateLimitError:
+        except anthropic.RateLimitError as e:
+            last_err = e
             if attempt == 0:
                 logger.warning("Rate limited, waiting 60s before retry")
                 time.sleep(60)
-            else:
-                raise
         except anthropic.APIError as e:
+            last_err = e
             if attempt == 0:
                 logger.warning("API error (%s), retrying in 5s", e)
                 time.sleep(5)
-            else:
-                raise
 
-    return {}  # unreachable, but satisfies type checker
+    raise last_err  # type: ignore[misc]
 
 
 def parse_claude_response(text: str) -> dict:
@@ -357,8 +366,9 @@ def build_frontmatter(filename: str,
         "filed_by: note-sorter",
     ]
     if tags:
-        tag_str = ", ".join(tags)
-        lines.append(f"tags: {tag_str}")
+        lines.append("tags:")
+        for tag in tags:
+            lines.append(f"  - {tag}")
     lines.append("---")
     return "\n".join(lines)
 
@@ -371,7 +381,13 @@ def strip_existing_frontmatter(content: str) -> tuple[dict | None, str]:
     if len(parts) < 3:
         return None, content
     # parts[0] is empty, parts[1] is frontmatter, parts[2] is body
-    return None, parts[2].lstrip("\n")
+    fm_lines = parts[1].strip().splitlines()
+    fm_dict: dict = {}
+    for line in fm_lines:
+        if ":" in line:
+            key, _, value = line.partition(":")
+            fm_dict[key.strip()] = value.strip()
+    return fm_dict if fm_dict else None, parts[2].lstrip("\n")
 
 
 # ---------------------------------------------------------------------------
@@ -453,7 +469,17 @@ def execute_filing(decision: dict, note_path: Path, note_content: str,
 # Main
 # ---------------------------------------------------------------------------
 def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Obsidian Easy — smart note filing for Obsidian vaults",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="log actions without modifying the vault")
+    args = parser.parse_args()
+
     config = load_config()
+    if args.dry_run:
+        config["dry_run"] = True
 
     if not config["vault_path"]:
         print("Error: vault_path not set in config.json", file=sys.stderr)
@@ -481,7 +507,7 @@ def main() -> int:
         config["vault_path"], cache_path,
         config["excluded_dirs"], logger,
     )
-    vault_index_text = format_index_for_prompt(notes)
+    vault_index_text = format_index_for_prompt(notes, logger)
 
     # Load filing preferences
     filing_prompt = load_filing_prompt(config["config_dir"])
@@ -532,8 +558,8 @@ def main() -> int:
             logger.error("API error processing %s: %s — stopping this run",
                          note_path.name, e)
             break
-        except Exception:
-            logger.exception("Unexpected error processing %s", note_path.name)
+        except (OSError, ValueError, TypeError, KeyError) as e:
+            logger.error("Unexpected error processing %s: %s", note_path.name, e)
             continue
 
     logger.info("Run complete")

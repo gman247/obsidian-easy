@@ -15,5 +15,5 @@ FILENAME="${DROP_DIR}/${TIMESTAMP}.md"
 # Create the file with a heading placeholder
 printf "# \n\n" > "$FILENAME"
 
-# Open in the configured editor
-eval "$EDITOR_CMD" "\"$FILENAME\""
+# Open in the configured editor (use array splitting, not eval, to avoid injection)
+${=EDITOR_CMD} "$FILENAME"
